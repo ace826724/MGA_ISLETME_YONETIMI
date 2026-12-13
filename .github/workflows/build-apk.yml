@@ -68,23 +68,6 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: İmza anahtarını hazırla
-        env:
-          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-        run: |
-          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ]; then
-            echo "HATA: ANDROID_KEYSTORE_BASE64 veya ANDROID_KEYSTORE_PASSWORD secret'ı eksik."
-            exit 1
-          fi
-
-          printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' \
-            | base64 -d > "$RUNNER_TEMP/mga.p12"
-
-          export KEYSTORE_PASSWORD="$(printf '%s' "$KEYSTORE_PASSWORD" | tr -d '[:space:]')"
-          keytool -list -v -keystore "$RUNNER_TEMP/mga.p12" -storetype PKCS12 \
-            -storepass:env KEYSTORE_PASSWORD -alias mga | grep 'SHA256:'
-
       - name: Python kur
         uses: actions/setup-python@v5
         with:
@@ -308,25 +291,7 @@ jobs:
 
       - name: APK oluştur
         working-directory: ${{ steps.project.outputs.dir }}/android
-        env:
-          MGA_KEYSTORE: ${{ runner.temp }}/mga.p12
-          MGA_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
         run: |
-          cat >> app/build.gradle <<'EOF'
-
-          android {
-              signingConfigs {
-                  debug {
-                      storeFile file(System.getenv('MGA_KEYSTORE'))
-                      storeType 'PKCS12'
-                      storePassword System.getenv('MGA_KEYSTORE_PASSWORD').trim()
-                      keyAlias 'mga'
-                      keyPassword System.getenv('MGA_KEYSTORE_PASSWORD').trim()
-                  }
-              }
-          }
-          EOF
-
           chmod +x gradlew
           ./gradlew assembleDebug
 
