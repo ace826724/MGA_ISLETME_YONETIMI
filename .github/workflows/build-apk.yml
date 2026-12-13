@@ -293,15 +293,45 @@ jobs:
         working-directory: ${{ steps.project.outputs.dir }}/android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug
+          # Geçici imza: her derlemede üretilir, hiçbir yerde saklanmaz
+          export TMP_PASS="$(openssl rand -hex 24)"
+          keytool -genkeypair -keystore "$RUNNER_TEMP/tmp.p12" -storetype PKCS12 -alias mga \
+            -keyalg RSA -keysize 3072 -validity 10950 -dname "CN=MGA" -storepass:env TMP_PASS
+          cat >> app/build.gradle <<'EOF'
+
+          android {
+              signingConfigs {
+                  mgaRelease {
+                      storeFile file(System.getenv('RUNNER_TEMP') + '/tmp.p12')
+                      storeType 'PKCS12'
+                      storePassword System.getenv('TMP_PASS')
+                      keyAlias 'mga'
+                      keyPassword System.getenv('TMP_PASS')
+                  }
+              }
+              buildTypes {
+                  release {
+                      signingConfig signingConfigs.mgaRelease
+                      debuggable false
+                  }
+              }
+          }
+          EOF
+
+          ./gradlew --no-daemon assembleRelease
 
           # Sonucu kaynak dosyada değil, üretilen APK'da doğrula
-          APK=app/build/outputs/apk/debug/app-debug.apk
+          APK=app/build/outputs/apk/release/app-release.apk
           AAPT2="$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -n 1)"
 
           PERMS="$("$AAPT2" dump permissions "$APK")"
           if echo "$PERMS" | grep -q 'android.permission.INTERNET'; then
             echo "HATA: APK içinde INTERNET izni var."
+            exit 1
+          fi
+
+          if "$AAPT2" dump badging "$APK" | grep -q 'application-debuggable'; then
+            echo "HATA: APK debuggable."
             exit 1
           fi
 
@@ -313,7 +343,7 @@ jobs:
 
           mkdir -p "$RUNNER_TEMP/mga-output"
 
-          cp app/build/outputs/apk/debug/app-debug.apk \
+          cp app/build/outputs/apk/release/app-release.apk \
             "$RUNNER_TEMP/mga-output/MGA_Isletme_Yonetimi.apk"
 
       - name: APK dosyasını yükle
