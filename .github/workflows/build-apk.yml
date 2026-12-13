@@ -68,6 +68,23 @@ jobs:
           distribution: temurin
           java-version: '21'
 
+      - name: İmza anahtarını hazırla
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ]; then
+            echo "HATA: ANDROID_KEYSTORE_BASE64 veya ANDROID_KEYSTORE_PASSWORD secret'ı eksik."
+            exit 1
+          fi
+
+          printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' \
+            | base64 -d > "$RUNNER_TEMP/mga.p12"
+
+          export KEYSTORE_PASSWORD="$(printf '%s' "$KEYSTORE_PASSWORD" | tr -d '[:space:]')"
+          keytool -list -v -keystore "$RUNNER_TEMP/mga.p12" -storetype PKCS12 \
+            -storepass:env KEYSTORE_PASSWORD -alias mga | grep 'SHA256:'
+
       - name: Python kur
         uses: actions/setup-python@v5
         with:
@@ -94,15 +111,18 @@ jobs:
         run: |
           if [ ! -f android/app/src/main/AndroidManifest.xml ]; then
             echo "AndroidManifest.xml bulunamadı."
-            echo "Android projesi yeniden oluşturuluyor."
+            echo "Eksik Android projesi geçici çalışma alanında yeniden oluşturuluyor."
 
             rm -rf android
             npx cap add android
           else
-            echo "Android projesi mevcut."
+            echo "AndroidManifest.xml mevcut. Proje korunuyor."
           fi
 
-          test -f android/app/src/main/AndroidManifest.xml
+          if [ ! -f android/app/src/main/AndroidManifest.xml ]; then
+            echo "HATA: AndroidManifest.xml oluşturulamadı."
+            exit 1
+          fi
 
           mkdir -p android/app/src/main/java/com/mga/isletme
 
@@ -116,111 +136,61 @@ jobs:
 
           python - <<'PY'
           from pathlib import Path
-          import xml.etree.ElementTree as ET
+          import xml.dom.minidom
 
-          ANDROID_NS = "http://schemas.android.com/apk/res/android"
-          ET.register_namespace("android", ANDROID_NS)
+          def read(p):
+              return Path(p).read_text(encoding="utf-8")
 
-          def android_attr(name):
-              return f"{{{ANDROID_NS}}}{name}"
+          def write(p, s):
+              Path(p).write_text(s, encoding="utf-8")
 
-          # 1. Manifesti XML olarak güvenli biçimde düzenle
-          manifest = Path("android/app/src/main/AndroidManifest.xml")
+          def insert_after(p, anchor, text):
+              s = read(p)
+              if text.strip() in s:
+                  return
+              if anchor not in s:
+                  raise SystemExit(f"HATA: {p} içinde '{anchor}' bulunamadı")
+              write(p, s.replace(anchor, anchor + text, 1))
 
-          tree = ET.parse(manifest)
-          root = tree.getroot()
+          # 1) Manifest: metin arama yerine XML olarak düzenle
+          manifest = "android/app/src/main/AndroidManifest.xml"
+          dom = xml.dom.minidom.parse(manifest)
+          root = dom.documentElement
+          internet = "android.permission.INTERNET"
 
-          # INTERNET iznini kaldır
-          for element in list(root):
-              if element.tag == "uses-permission":
-                  if element.get(android_attr("name")) == "android.permission.INTERNET":
-                      root.remove(element)
+          for tag in ("uses-permission", "uses-permission-sdk-23"):
+              for el in list(root.getElementsByTagName(tag)):
+                  if el.getAttribute("android:name") == internet:
+                      el.parentNode.removeChild(el)
 
-          # allowBackup değerini false yap
-          application = root.find("application")
-          if application is None:
-              raise SystemExit("HATA: Manifest içinde application etiketi bulunamadı.")
+          # Kütüphanelerden gelen izni de manifest birleştirirken sil
+          root.setAttribute("xmlns:tools", "http://schemas.android.com/tools")
+          rule = dom.createElement("uses-permission")
+          rule.setAttribute("android:name", internet)
+          rule.setAttribute("tools:node", "remove")
+          root.appendChild(rule)
 
-          application.set(android_attr("allowBackup"), "false")
+          # Bilerek kapalı: uygulama verisi Android yedeğine girmesin
+          application = root.getElementsByTagName("application")[0]
+          application.setAttribute("android:allowBackup", "false")
+          Path(manifest).write_bytes(dom.toxml(encoding="utf-8"))
 
-          tree.write(
-              manifest,
-              encoding="utf-8",
-              xml_declaration=True
-          )
+          # 2) Kotlin desteği (MgaNativePlugin.kt için gerekli)
+          insert_after("android/build.gradle", "dependencies {",
+              "\n        classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:1.9.25'")
 
-          # Yazılan manifesti tekrar doğrula
-          ET.parse(manifest)
-          print("Manifest XML güvenli şekilde güncellendi.")
+          app = "android/app/build.gradle"
+          insert_after(app, "apply plugin: 'com.android.application'",
+              "\napply plugin: 'kotlin-android'")
+          insert_after(app, "dependencies {",
+              '\n    implementation "androidx.documentfile:documentfile:1.0.1"')
+          if "jvmTarget" not in read(app):
+              write(app, read(app) + "\nandroid {\n    kotlinOptions {\n        jvmTarget = '21'\n    }\n}\n")
 
-          # 2. Kotlin Gradle desteği
-          build_gradle = Path("android/build.gradle")
-          text = build_gradle.read_text(encoding="utf-8")
-
-          kotlin_classpath = "classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:1.9.25'"
-
-          if kotlin_classpath not in text:
-              anchor = "dependencies {"
-              if anchor not in text:
-                  raise SystemExit("HATA: android/build.gradle dependencies bulunamadı.")
-              text = text.replace(
-                  anchor,
-                  anchor + "\n        " + kotlin_classpath,
-                  1
-              )
-              build_gradle.write_text(text, encoding="utf-8")
-
-          # 3. App Gradle Kotlin eklentisi
-          app = Path("android/app/build.gradle")
-          text = app.read_text(encoding="utf-8")
-
-          plugin = "apply plugin: 'kotlin-android'"
-          if plugin not in text:
-              anchor = "apply plugin: 'com.android.application'"
-              if anchor not in text:
-                  raise SystemExit("HATA: Android application plugin bulunamadı.")
-              text = text.replace(anchor, anchor + "\n" + plugin, 1)
-
-          document_file = 'implementation "androidx.documentfile:documentfile:1.0.1"'
-          if document_file not in text:
-              anchor = "dependencies {"
-              if anchor not in text:
-                  raise SystemExit("HATA: app/build.gradle dependencies bulunamadı.")
-              text = text.replace(anchor, anchor + "\n    " + document_file, 1)
-
-          if "jvmTarget" not in text:
-              text += """
-
-          android {
-              kotlinOptions {
-                  jvmTarget = '21'
-              }
-          }
-          """
-
-          app.write_text(text, encoding="utf-8")
-
-          # 4. Kotlin dosyası importları
-          kotlin_file = Path(
-              "android/app/src/main/java/com/mga/isletme/MgaNativePlugin.kt"
-          )
-          text = kotlin_file.read_text(encoding="utf-8")
-
-          imports = [
-              "import com.getcapacitor.annotation.ActivityCallback",
-              "import androidx.activity.result.ActivityResult"
-          ]
-
-          anchor = "import com.getcapacitor.*"
-          if anchor not in text:
-              raise SystemExit("HATA: Kotlin dosyasında Capacitor import satırı bulunamadı.")
-
-          for item in imports:
-              if item not in text:
-                  text = text.replace(anchor, anchor + "\n" + item, 1)
-
-          kotlin_file.write_text(text, encoding="utf-8")
-          print("Kotlin yapılandırması tamamlandı.")
+          # 3) Eksik import'lar (yalnızca kopyalanan dosyada)
+          insert_after("android/app/src/main/java/com/mga/isletme/MgaNativePlugin.kt",
+              "import com.getcapacitor.*",
+              "\nimport com.getcapacitor.annotation.ActivityCallback\nimport androidx.activity.result.ActivityResult")
           PY
 
       - name: Uygulama simgesini ekle
@@ -233,62 +203,36 @@ jobs:
           src = Image.open("android-icons/play-store-icon-512.png").convert("RGBA")
           res = Path("android/app/src/main/res")
 
+          # Arka plan: simgenin köşe renklerinden degrade
           corners = Image.new("RGB", (2, 2))
           points = [(40, 40), (470, 40), (40, 470), (470, 470)]
-
-          for xy, p in zip(
-              [(0, 0), (1, 0), (0, 1), (1, 1)],
-              points
-          ):
+          for xy, p in zip([(0, 0), (1, 0), (0, 1), (1, 1)], points):
               corners.putpixel(xy, src.getpixel(p)[:3])
-
           bg = corners.resize((432, 432), Image.BILINEAR).convert("RGBA")
 
+          # Ön plan: kenarları yumuşatılmış simge, güvenli alanın içinde
           mask = Image.new("L", src.size, 0)
-          ImageDraw.Draw(mask).rounded_rectangle(
-              (14, 14, 497, 497),
-              radius=80,
-              fill=255
-          )
-
+          ImageDraw.Draw(mask).rounded_rectangle((14, 14, 497, 497), radius=80, fill=255)
           soft = src.copy()
-          soft.putalpha(
-              ImageChops.multiply(
-                  src.getchannel("A"),
-                  mask.filter(ImageFilter.GaussianBlur(7))
-              )
-          )
-
+          soft.putalpha(ImageChops.multiply(
+              src.getchannel("A"), mask.filter(ImageFilter.GaussianBlur(7))))
           fg = Image.new("RGBA", (432, 432), (0, 0, 0, 0))
-          fg.alpha_composite(
-              soft.resize((256, 256), Image.LANCZOS),
-              (88, 88)
-          )
+          fg.alpha_composite(soft.resize((256, 256), Image.LANCZOS), (88, 88))
 
+          # Eski Android sürümleri için yuvarlak simge
           circle = Image.alpha_composite(bg, fg).crop((72, 72, 360, 360))
-
           round_mask = Image.new("L", circle.size, 0)
           ImageDraw.Draw(round_mask).ellipse((0, 0, 287, 287), fill=255)
           circle.putalpha(round_mask)
 
-          densities = {
-              "mdpi": 1,
-              "hdpi": 1.5,
-              "xhdpi": 2,
-              "xxhdpi": 3,
-              "xxxhdpi": 4
-          }
-
+          densities = {"mdpi": 1, "hdpi": 1.5, "xhdpi": 2, "xxhdpi": 3, "xxxhdpi": 4}
           for name, scale in densities.items():
               folder = res / f"mipmap-{name}"
               folder.mkdir(parents=True, exist_ok=True)
-
-              for img, file, dp in [
-                  (src, "ic_launcher.png", 48),
-                  (circle, "ic_launcher_round.png", 48),
-                  (fg, "mga_fg.png", 108),
-                  (bg, "mga_bg.png", 108)
-              ]:
+              for img, file, dp in [(src, "ic_launcher.png", 48),
+                                    (circle, "ic_launcher_round.png", 48),
+                                    (fg, "mga_fg.png", 108),
+                                    (bg, "mga_bg.png", 108)]:
                   px = int(dp * scale)
                   img.resize((px, px), Image.LANCZOS).save(folder / file)
 
@@ -298,13 +242,10 @@ jobs:
               <foreground android:drawable="@mipmap/mga_fg"/>
           </adaptive-icon>
           """
-
           adaptive = res / "mipmap-anydpi-v26"
           adaptive.mkdir(parents=True, exist_ok=True)
-
           for file in ("ic_launcher.xml", "ic_launcher_round.xml"):
               (adaptive / file).write_text(xml, encoding="utf-8")
-
           print("MGA simgesi eklendi.")
           PY
 
@@ -318,84 +259,92 @@ jobs:
 
           res = Path("android/app/src/main/res")
           src = Image.open("android-icons/play-store-icon-512.png").convert("RGBA")
-          color = (15, 56, 93)
+          color = (15, 56, 93)  # #0F385D
 
+          # Kenarları arka plana karışsın diye yumuşat
           mask = Image.new("L", src.size, 0)
-          ImageDraw.Draw(mask).rounded_rectangle(
-              (14, 14, 497, 497),
-              radius=80,
-              fill=255
-          )
-
+          ImageDraw.Draw(mask).rounded_rectangle((14, 14, 497, 497), radius=80, fill=255)
           soft = src.copy()
-          soft.putalpha(
-              ImageChops.multiply(
-                  src.getchannel("A"),
-                  mask.filter(ImageFilter.GaussianBlur(7))
-              )
-          )
+          soft.putalpha(ImageChops.multiply(
+              src.getchannel("A"), mask.filter(ImageFilter.GaussianBlur(7))))
 
+          # Android 12+ açılış simgesi (dairesel alana sığar)
           icon = Image.new("RGBA", (936, 936), (0, 0, 0, 0))
           icon.alpha_composite(soft, (212, 212))
-
           (res / "drawable-nodpi").mkdir(parents=True, exist_ok=True)
           icon.save(res / "drawable-nodpi/mga_splash_icon.png")
 
+          # Capacitor'ın tüm splash.png dosyalarını aynı boyutta değiştir
           files = list(res.glob("drawable*/splash.png"))
-
           for file in files:
               with Image.open(file) as old:
                   w, h = old.size
-
               page = Image.new("RGBA", (w, h), color + (255,))
               side = int(min(w, h) * 0.5)
-
-              page.alpha_composite(
-                  soft.resize((side, side), Image.LANCZOS),
-                  ((w - side) // 2, (h - side) // 2)
-              )
-
+              page.alpha_composite(soft.resize((side, side), Image.LANCZOS),
+                                   ((w - side) // 2, (h - side) // 2))
               page.convert("RGB").save(file)
 
           (res / "values/mga_splash.xml").write_text(
               '<?xml version="1.0" encoding="utf-8"?>\n'
               '<resources>\n'
               '    <color name="mga_splash_bg">#0F385D</color>\n'
-              '</resources>\n',
-              encoding="utf-8"
-          )
+              '</resources>\n', encoding="utf-8")
 
           styles = res / "values/styles.xml"
           text = styles.read_text(encoding="utf-8")
-
           if "mga_splash_bg" not in text:
               items = (
                   '\n        <item name="windowSplashScreenBackground">@color/mga_splash_bg</item>'
-                  '\n        <item name="windowSplashScreenAnimatedIcon">@drawable/mga_splash_icon</item>'
-              )
-
+                  '\n        <item name="windowSplashScreenAnimatedIcon">@drawable/mga_splash_icon</item>')
               text, count = re.subn(
                   r'<style name="AppTheme\.NoActionBarLaunch"[^>]*>',
-                  lambda m: m.group(0) + items,
-                  text,
-                  count=1
-              )
-
+                  lambda m: m.group(0) + items, text, count=1)
               if count == 0:
-                  raise SystemExit(
-                      "HATA: styles.xml içinde açılış teması bulunamadı."
-                  )
-
+                  raise SystemExit("HATA: styles.xml içinde açılış teması bulunamadı")
               styles.write_text(text, encoding="utf-8")
-
           print(f"Açılış ekranı değiştirildi ({len(files)} görsel).")
           PY
 
       - name: APK oluştur
         working-directory: ${{ steps.project.outputs.dir }}/android
+        env:
+          MGA_KEYSTORE: ${{ runner.temp }}/mga.p12
+          MGA_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
         run: |
+          cat >> app/build.gradle <<'EOF'
+
+          android {
+              signingConfigs {
+                  debug {
+                      storeFile file(System.getenv('MGA_KEYSTORE'))
+                      storeType 'PKCS12'
+                      storePassword System.getenv('MGA_KEYSTORE_PASSWORD').trim()
+                      keyAlias 'mga'
+                      keyPassword System.getenv('MGA_KEYSTORE_PASSWORD').trim()
+                  }
+              }
+          }
+          EOF
+
           chmod +x gradlew
           ./gradlew assembleDebug
+
+          # Sonucu kaynak dosyada değil, üretilen APK'da doğrula
+          APK=app/build/outputs/apk/debug/app-debug.apk
+          AAPT2="$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -n 1)"
+
+          PERMS="$("$AAPT2" dump permissions "$APK")"
+          if echo "$PERMS" | grep -q 'android.permission.INTERNET'; then
+            echo "HATA: APK içinde INTERNET izni var."
+            exit 1
+          fi
+
+          TREE="$("$AAPT2" dump xmltree "$APK" --file AndroidManifest.xml)"
+          if ! echo "$TREE" | grep -qE 'allowBackup\(0x01010280\)=(false|\(type 0x12\)0x0)'; then
+            echo "HATA: APK içinde allowBackup kapalı değil."
+            exit 1
+          fi
 
           mkdir -p "$RUNNER_TEMP/mga-output"
 
