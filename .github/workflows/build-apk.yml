@@ -89,13 +89,22 @@ jobs:
         working-directory: ${{ steps.project.outputs.dir }}
         run: npm run build
 
-      - name: Android projesini hazırla
+      - name: Android projesini kontrol et ve hazırla
         working-directory: ${{ steps.project.outputs.dir }}
         run: |
-          if [ ! -d android ]; then
+          if [ ! -f android/app/src/main/AndroidManifest.xml ]; then
+            echo "AndroidManifest.xml bulunamadı."
+            echo "Eksik Android projesi geçici çalışma alanında yeniden oluşturuluyor."
+
+            rm -rf android
             npx cap add android
           else
-            echo "Android platformu zaten mevcut; yeniden oluşturulmuyor."
+            echo "AndroidManifest.xml mevcut. Proje korunuyor."
+          fi
+
+          if [ ! -f android/app/src/main/AndroidManifest.xml ]; then
+            echo "HATA: AndroidManifest.xml oluşturulamadı."
+            exit 1
           fi
 
           mkdir -p android/app/src/main/java/com/mga/isletme
