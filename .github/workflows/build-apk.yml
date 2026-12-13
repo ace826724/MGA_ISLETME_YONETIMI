@@ -1,4 +1,3 @@
-
 name: MGA İşletme Yönetimi Android APK
 
 on:
@@ -19,24 +18,24 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Depo dosyalarını indir
+      - name: Proje ZIP dosyasını indir
         env:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
           BRANCH: main
         run: |
-          mkdir -p "$GITHUB_WORKSPACE"
-          gh api \
-            "repos/$REPOSITORY/contents/MGA_Isletme_Yonetimi.zip?ref=$BRANCH" \
-            --jq '.content' | tr -d '\n' | base64 -d \
-            > "$GITHUB_WORKSPACE/MGA_Isletme_Yonetimi.zip"
+          curl -fL \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github.raw+json" \
+            "https://api.github.com/repos/$REPOSITORY/contents/MGA_Isletme_Yonetimi.zip?ref=$BRANCH" \
+            -o "$RUNNER_TEMP/MGA_Isletme_Yonetimi.zip"
 
-          test -s "$GITHUB_WORKSPACE/MGA_Isletme_Yonetimi.zip"
+          test -s "$RUNNER_TEMP/MGA_Isletme_Yonetimi.zip"
 
       - name: ZIP dosyasını aç
         run: |
           mkdir -p "$RUNNER_TEMP/mga"
-          unzip -q "$GITHUB_WORKSPACE/MGA_Isletme_Yonetimi.zip" \
+          unzip -q "$RUNNER_TEMP/MGA_Isletme_Yonetimi.zip" \
             -d "$RUNNER_TEMP/mga"
 
       - name: Proje klasörünü bul
@@ -90,10 +89,14 @@ jobs:
         working-directory: ${{ steps.project.outputs.dir }}
         run: npm run build
 
-      - name: Android projesini oluştur
+      - name: Android projesini hazırla
         working-directory: ${{ steps.project.outputs.dir }}
         run: |
-          npx cap add android
+          if [ ! -d android ]; then
+            npx cap add android
+          else
+            echo "Android platformu zaten mevcut; yeniden oluşturulmuyor."
+          fi
 
           mkdir -p android/app/src/main/java/com/mga/isletme
 
