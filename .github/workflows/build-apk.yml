@@ -348,7 +348,9 @@ jobs:
 
           mkdir -p "$RUNNER_TEMP/mga-output"
 
-          cp app/build/outputs/apk/release/app-release.apk \
+          test -s app/build/outputs/apk/debug/app-debug.apk
+
+          cp app/build/outputs/apk/debug/app-debug.apk \
             "$RUNNER_TEMP/mga-output/MGA_Isletme_Yonetimi_DEBUG.apk"
 
       - name: APK dosyasını yükle
