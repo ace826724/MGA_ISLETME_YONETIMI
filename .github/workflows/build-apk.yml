@@ -84,6 +84,7 @@ jobs:
           else
             npm install
           fi
+          npm ls --depth=0 || true
 
       - name: Web uygulamasını hazırla
         working-directory: ${{ steps.project.outputs.dir }}
@@ -156,6 +157,12 @@ jobs:
           # Bilerek kapalı: uygulama verisi Android yedeğine girmesin
           application = root.getElementsByTagName("application")[0]
           application.setAttribute("android:allowBackup", "false")
+          application.setAttribute("android:usesCleartextTraffic", "false")
+          application.setAttribute("android:dataExtractionRules", "@xml/mga_data_extraction_rules")
+          domains = "".join('<exclude domain="%s"/>' % d for d in ("root", "file", "database", "sharedpref", "external"))
+          rules = '<?xml version="1.0" encoding="utf-8"?>\n<data-extraction-rules><cloud-backup>%s</cloud-backup><device-transfer>%s</device-transfer></data-extraction-rules>\n' % (domains, domains)
+          Path("android/app/src/main/res/xml").mkdir(parents=True, exist_ok=True)
+          Path("android/app/src/main/res/xml/mga_data_extraction_rules.xml").write_text(rules, encoding="utf-8")
           Path(manifest).write_bytes(dom.toxml(encoding="utf-8"))
 
           # 2) Kotlin desteği (MgaNativePlugin.kt için gerekli)
@@ -293,45 +300,34 @@ jobs:
         working-directory: ${{ steps.project.outputs.dir }}/android
         run: |
           chmod +x gradlew
-          # Geçici imza: her derlemede üretilir, hiçbir yerde saklanmaz
-          export TMP_PASS="$(openssl rand -hex 24)"
-          keytool -genkeypair -keystore "$RUNNER_TEMP/tmp.p12" -storetype PKCS12 -alias mga \
-            -keyalg RSA -keysize 3072 -validity 10950 -dname "CN=MGA" -storepass:env TMP_PASS
-          cat >> app/build.gradle <<'EOF'
-
-          android {
-              signingConfigs {
-                  mgaRelease {
-                      storeFile file(System.getenv('RUNNER_TEMP') + '/tmp.p12')
-                      storeType 'PKCS12'
-                      storePassword System.getenv('TMP_PASS')
-                      keyAlias 'mga'
-                      keyPassword System.getenv('TMP_PASS')
-                  }
-              }
-              buildTypes {
-                  release {
-                      signingConfig signingConfigs.mgaRelease
-                      debuggable false
+          # Kalıcı release keystore yapılandırılmaz. Test amaçlı debug APK üretilir.
+          # Maven Central 429 hatasına karşı Google aynasından indir
+          mkdir -p "$HOME/.gradle/init.d"
+          cat > "$HOME/.gradle/init.d/mirror.gradle" <<'GRADLE'
+          def mirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
+          def useMirror = { repos ->
+              repos.all { repo ->
+                  if (repo instanceof MavenArtifactRepository && repo.url.toString().contains('repo.maven.apache.org')) {
+                      repo.url = mirror
                   }
               }
           }
-          EOF
+          allprojects {
+              useMirror(buildscript.repositories)
+              useMirror(repositories)
+          }
+          GRADLE
 
-          ./gradlew --no-daemon assembleRelease
+          # Geçici ağ hatasında bir kez daha dene
+          ./gradlew --no-daemon assembleDebug || { sleep 90; ./gradlew --no-daemon assembleDebug; }
 
           # Sonucu kaynak dosyada değil, üretilen APK'da doğrula
-          APK=app/build/outputs/apk/release/app-release.apk
+          APK=app/build/outputs/apk/debug/app-debug.apk
           AAPT2="$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -n 1)"
 
           PERMS="$("$AAPT2" dump permissions "$APK")"
           if echo "$PERMS" | grep -q 'android.permission.INTERNET'; then
             echo "HATA: APK içinde INTERNET izni var."
-            exit 1
-          fi
-
-          if "$AAPT2" dump badging "$APK" | grep -q 'application-debuggable'; then
-            echo "HATA: APK debuggable."
             exit 1
           fi
 
@@ -341,15 +337,24 @@ jobs:
             exit 1
           fi
 
+          if ! echo "$TREE" | grep -qE 'usesCleartextTraffic.*(false|0x0)'; then
+            echo "HATA: APK içinde açık metin trafiği kapalı değil."
+            exit 1
+          fi
+          if ! echo "$TREE" | grep -q 'dataExtractionRules'; then
+            echo "HATA: APK içinde veri aktarım kuralları yok."
+            exit 1
+          fi
+
           mkdir -p "$RUNNER_TEMP/mga-output"
 
           cp app/build/outputs/apk/release/app-release.apk \
-            "$RUNNER_TEMP/mga-output/MGA_Isletme_Yonetimi.apk"
+            "$RUNNER_TEMP/mga-output/MGA_Isletme_Yonetimi_DEBUG.apk"
 
       - name: APK dosyasını yükle
         uses: actions/upload-artifact@v4
         with:
-          name: MGA-Isletme-Yonetimi-APK
-          path: ${{ runner.temp }}/mga-output/MGA_Isletme_Yonetimi.apk
+          name: MGA-Isletme-Yonetimi-DEBUG-APK
+          path: ${{ runner.temp }}/mga-output/MGA_Isletme_Yonetimi_DEBUG.apk
           retention-days: 7
           if-no-files-found: error
